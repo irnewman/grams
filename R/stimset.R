@@ -70,7 +70,7 @@ grams_design <- function(
   if (!is.null(unsolvables)) {
     unsolvables$options <- utils::modifyList(
       list(n_candidates = 3, n_swaps = 1, swap_type = "either",
-           swap_strategy = "phonetic", max_attempts = 300),
+           swap_strategy = "phonetic", keep_order = FALSE, reorder_depth = 2),
       if (is.null(unsolvables$options)) list() else unsolvables$options
     )
   }
@@ -230,11 +230,19 @@ validate_design <- function(design)
   check_split(s$split, "solutions")
   check_match(s$match, s$split, "solutions")
 
+  if (is.null(s$split) && !is.null(s$match))
+    fail("'match' in solutions needs a 'split': matching only applies across conditions. ",
+         "Remove 'match', or add a 'split'.")
+
   # anagrams, for every solution condition
   a <- design$anagrams
   check_filter(a$filter, "anagrams")
   check_split(a$split, "anagrams")
   check_match(a$match, a$split, "anagrams")
+
+  if (is.null(a$split) && !is.null(a$match))
+    fail("'match' in anagrams needs a 'split': matching only applies across conditions. ",
+         "Remove 'match', or add a 'split'.")
 
   if (!is.null(a$by_solution_level)) {
     sol_levels <- design_levels(design, "solutions")
@@ -273,7 +281,8 @@ validate_design <- function(design)
            "or set unsolvables = NULL to skip them.")
     check_match(u$match, NULL, "unsolvables")
 
-    known <- c("n_candidates", "n_swaps", "swap_type", "swap_strategy", "max_attempts")
+    known <- c("n_candidates", "n_swaps", "swap_type", "swap_strategy",
+               "keep_order", "reorder_depth")
     bad <- setdiff(names(u$options), known)
     if (length(bad) > 0)
       fail("Unknown unsolvable option(s): ", paste(bad, collapse = ", "),
@@ -512,6 +521,26 @@ select_solutions_for <- function(design, usable, n = NULL,
   # solution pool: usable words only
   pool <- grams::GRAMS[tolower(grams::GRAMS$Word) %in% usable$Word, ]
 
+  # no solution split: nothing to match, so sample words directly
+  if (is.null(sol$split)) {
+    if (!is.null(seed)) set.seed(seed)
+
+    pool <- apply_filters(pool, sol$filter)
+    n_take <- if (identical(n, "all")) nrow(pool) else min(n, nrow(pool))
+
+    solutions <- pool[sample(nrow(pool), n_take), ]
+    solutions$string    <- tolower(solutions$Word)
+    solutions$condition <- "all"
+    solutions$item_nr   <- seq_len(n_take)
+
+    # no LexOPS parameters, so the review window can't regenerate
+    attr(solutions, "selection_params") <- NULL
+    if (auto_review) solutions <- review_solutions(solutions)
+
+    attr(solutions, "design") <- design
+    return(solutions)
+  }
+
   # split as a LexOPS string, e.g. "4:4 ~ 5:5 ~ 6:6"
   split_by <- NULL
   if (!is.null(sol$split)) {
@@ -641,28 +670,34 @@ make_anagram_pool <- function(design, solutions, database, n_per_cell = 3)
   u <- design$unsolvables
   o <- u$options
 
-  message("Making unsolvables for ", nrow(pool), " candidate anagrams...")
+  us <- generate_unsolvable_sets(pool, names(u$match), u$match,
+                                 n_swaps = o$n_swaps, swap_type = o$swap_type,
+                                 swap_strategy = o$swap_strategy,
+                                 keep_order = o$keep_order,
+                                 reorder_depth = o$reorder_depth)
 
-  unsolvable_pool <- suppressWarnings(generate_unsolvable_anagrams(
-    anagrams      = pool,
-    match_metrics = names(u$match),
-    tolerance     = u$match,
-    n_candidates  = o$n_candidates,
-    n_swaps       = o$n_swaps,
-    swap_type     = o$swap_type,
-    swap_strategy = o$swap_strategy,
-    max_attempts  = o$max_attempts
-  ))
+  # per solution, pick the letter change that works for at least one
+  # candidate in every anagram condition, and for the most candidates
+  n_cond <- max(1, length(ana_levels))
+  best <- us |>
+    dplyr::summarise(conds = dplyr::n_distinct(anagram_condition),
+                     n_ok  = dplyr::n_distinct(Anagram),
+                     score = mean(match_score),
+                     .by = c(item_nr, Solution, substitution)) |>
+    dplyr::filter(conds == n_cond) |>
+    dplyr::arrange(dplyr::desc(n_ok), score) |>
+    dplyr::slice(1, .by = c(item_nr, Solution))
 
-  # keep candidates that got at least one unsolvable
-  has_unsolvable <- dplyr::distinct(unsolvable_pool, item_nr, Solution, Anagram)
+  # keep only candidates that work with their solution's chosen change
+  keep <- us |>
+    dplyr::semi_join(best, by = c("item_nr", "Solution", "substitution")) |>
+    dplyr::distinct(item_nr, Solution, Anagram)
+
   n_start <- length(unique(pool$item_nr))
-
-  pool <- dplyr::semi_join(pool, has_unsolvable,
-                           by = c("item_nr", "Solution", "Anagram"))
+  pool <- dplyr::semi_join(pool, keep, by = c("item_nr", "Solution", "Anagram"))
 
   # keep items where every solution x anagram condition still has a candidate
-  n_cells <- max(1, length(sol_levels)) * max(1, length(ana_levels))
+  n_cells <- max(1, length(sol_levels)) * n_cond
   complete_items <- pool |>
     dplyr::distinct(item_nr, Solution, anagram_condition) |>
     dplyr::count(item_nr) |>
@@ -670,18 +705,13 @@ make_anagram_pool <- function(design, solutions, database, n_per_cell = 3)
     dplyr::pull(item_nr)
 
   pool <- pool[pool$item_nr %in% complete_items, ]
-  unsolvable_pool <- unsolvable_pool[unsolvable_pool$item_nr %in% complete_items, ]
-
   attr(pool, "selection_params") <- params
-  attr(pool, "unsolvable_pool")  <- unsolvable_pool
 
-  # tell the user what to do next
   n_have <- length(complete_items)
   message("\n", n_have, " of ", n_start,
-          " items have a full set of unsolvables. You need ", design$n_items, ".")
-
+          " items can have a full set of unsolvables. You need ", design$n_items, ".")
   if (n_have >= design$n_items) {
-    message("Enough items. Continue with choose_anagrams().")
+    message("Enough items. Continue with filter_anagrams().")
   } else {
     message("Not enough items. Raise the tolerance in 'unsolvables' in ",
             "grams_design(), rerun it, then rerun make_anagram_pool(). ",
@@ -777,25 +807,42 @@ finish_anagrams <- function(anagrams, pool, design)
 prepare_unsolvables <- function(anagrams)
 {
   design <- attr(anagrams, "design")
-  u_pool <- attr(anagrams, "unsolvable_pool")
-
-  if (is.null(design$unsolvables) || is.null(u_pool)) {
+  if (is.null(design$unsolvables))
     stop("This design has no unsolvables (unsolvables = NULL in grams_design()). ",
          "Skip Stage 3.", call. = FALSE)
-  }
 
-  out <- dplyr::semi_join(u_pool, anagrams,
-                          by = c("item_nr", "Solution", "Anagram"))
+  u <- design$unsolvables
+  o <- u$options
 
-  # candidates were made before renaming, so rename LOW/HIGH here too
-  ana_levels <- design_levels(design, "anagrams")
-  if (!is.null(ana_levels)) {
-    out$anagram_condition <- c(LOW = ana_levels[1],
-                               HIGH = ana_levels[2])[out$anagram_condition]
-  }
+  us <- generate_unsolvable_sets(anagrams, names(u$match), u$match,
+                                 n_swaps = o$n_swaps, swap_type = o$swap_type,
+                                 swap_strategy = o$swap_strategy,
+                                 keep_order = o$keep_order,
+                                 reorder_depth = o$reorder_depth)
 
-  attr(out, "generation_params") <- attr(u_pool, "generation_params")
-  attr(out, "anagram_source")    <- anagrams
+  # a change is offered only if it works for every anagram of its solution
+  n_anagrams <- dplyr::count(dplyr::distinct(anagrams, item_nr, Solution, Anagram),
+                             item_nr, Solution, name = "n_needed")
+  valid <- us |>
+    dplyr::summarise(n = dplyr::n_distinct(Anagram), score = sum(match_score),
+                     .by = c(item_nr, Solution, substitution)) |>
+    dplyr::left_join(n_anagrams, by = c("item_nr", "Solution")) |>
+    dplyr::filter(n == n_needed) |>
+    dplyr::arrange(score) |>
+    dplyr::mutate(sub_rank = dplyr::row_number(), .by = c(item_nr, Solution)) |>
+    dplyr::filter(sub_rank <= o$n_candidates)
+
+  out <- us |>
+    dplyr::inner_join(dplyr::select(valid, item_nr, Solution, substitution, sub_rank),
+                      by = c("item_nr", "Solution", "substitution")) |>
+    dplyr::arrange(item_nr, Solution, anagram_condition, sub_rank)
+
+  attr(out, "generation_params") <- list(match_metrics = names(u$match),
+                                         tolerance = u$match,
+                                         n_swaps = o$n_swaps,
+                                         swap_type = o$swap_type,
+                                         swap_strategy = o$swap_strategy)
+  attr(out, "anagram_source") <- anagrams
   out
 }
 
@@ -979,4 +1026,233 @@ save_stimuli <- function(anagrams, unsolvables = NULL, dir, metrics = NULL)
 
   message("Saved stimuli.csv (", nrow(stimuli), " rows) and verification.csv to ", dir)
   invisible(list(stimuli = stimuli, verification = verification))
+}
+
+# internal: phonetically similar consonant replacements
+.consonant_subs_phonetic <- list(
+  p = c("b", "f"), b = c("p", "v"), t = c("d", "s"), d = c("t", "z"),
+  k = c("g", "c"), g = c("k"),      f = c("v", "p"), v = c("f", "b"),
+  s = c("z", "c"), z = c("s"),      m = c("n"),      n = c("m"),
+  l = c("r"),      r = c("l"),      w = c("v"),      h = c("k"),
+  c = c("k", "s"), j = c("g"),      q = c("k"),      x = c("z")
+)
+
+
+# internal: every letter change to a solution's letter set that leaves no
+# dictionary word; returns one row per change, with from/to letters
+unsolvable_substitutions <- function(solution, n_swaps, swap_type,
+                                     swap_strategy, sig_index)
+{
+  vowels <- c("a", "e", "i", "o", "u", "y")
+  consonants <- setdiff(letters, vowels)
+  ltrs <- strsplit(tolower(solution), "")[[1]]
+  is_v <- ltrs %in% vowels
+
+  # which letters may change together
+  pos_sets <- utils::combn(seq_along(ltrs), n_swaps, simplify = FALSE)
+  pos_sets <- Filter(function(p) switch(swap_type,
+                                        vowels_only     = all(is_v[p]),
+                                        consonants_only = all(!is_v[p]),
+                                        both            = any(is_v[p]) && any(!is_v[p]),
+                                        either          = TRUE), pos_sets)
+
+  # replacement options for one letter
+  options_for <- function(l) {
+    if (l %in% vowels) return(setdiff(vowels, l))
+    if (swap_strategy == "phonetic" && l %in% names(.consonant_subs_phonetic))
+      return(.consonant_subs_phonetic[[l]])
+    setdiff(consonants, l)
+  }
+
+  n_unique <- length(unique(ltrs))
+  out <- list()
+
+  for (p in pos_sets) {
+    grid <- expand.grid(lapply(ltrs[p], options_for), stringsAsFactors = FALSE)
+    for (g in seq_len(nrow(grid))) {
+      new <- ltrs
+      new[p] <- unlist(grid[g, ])
+
+      # same number of distinct letters, and no word in any order
+      if (length(unique(new)) != n_unique) next
+      if (length(solve_anagram(paste(new, collapse = ""), sig_index = sig_index,
+                               include_self = TRUE)) > 0) next
+
+      from <- ltrs[p]
+      to   <- unlist(grid[g, ])
+      out[[length(out) + 1]] <- data.frame(
+        from  = paste(from, collapse = ","),
+        to    = paste(to, collapse = ","),
+        label = paste(paste0(from, "\u2192", to), collapse = ", ")
+      )
+    }
+  }
+
+  if (length(out) == 0) return(NULL)
+  unique(dplyr::bind_rows(out))
+}
+
+
+# internal: apply a letter change to one anagram, keeping its letter order
+apply_substitution <- function(anagram, from, to)
+{
+  chars <- strsplit(anagram, "")[[1]]
+  from  <- strsplit(from, ",")[[1]]
+  to    <- strsplit(to, ",")[[1]]
+  done  <- rep(FALSE, length(chars))
+
+  for (i in seq_along(from)) {
+    idx <- which(chars == from[i] & !done)[1]
+    chars[idx] <- to[i]
+    done[idx]  <- TRUE
+  }
+  paste(chars, collapse = "")
+}
+
+
+#' Make unsolvable anagrams by changing each solution's letter set
+#'
+#' For each solution, finds every change of \code{n_swaps} letters that
+#' leaves a letter set forming no dictionary word, and applies the same
+#' change to each of that solution's anagrams, so all of a solution's
+#' unsolvables share one letter set. With \code{keep_order = TRUE}, each
+#' unsolvable keeps its anagram's letter order exactly. With
+#' \code{keep_order = FALSE}, the in-place version is used if it matches
+#' within \code{tolerance}; otherwise the nearest rearrangement that does
+#' (up to \code{reorder_depth} swaps of two letters).
+#'
+#' @param anagrams Anagrams, with item_nr, Solution, condition,
+#'   anagram_condition and Anagram columns.
+#' @param match_metrics Metrics to match, without prefix, e.g. "MLBF".
+#' @param tolerance Named list of tolerances, e.g. list(MLBF = 0.1).
+#' @param n_swaps Number of letters changed.
+#' @param swap_type "either", "vowels_only", "consonants_only" or "both".
+#' @param swap_strategy "phonetic", "random" or "weighted".
+#' @param keep_order Keep each anagram's letter order exactly (TRUE), or
+#'   allow the nearest rearrangement that matches (FALSE).
+#' @param reorder_depth Maximum number of two-letter swaps when
+#'   \code{keep_order = FALSE}.
+#' @param sig_index Signature index; defaults to grams::sig_index.
+#' @return One row per anagram and workable letter change, with the
+#'   unsolvable (\code{candidate}), the change (\code{substitution}),
+#'   letters out of place relative to the anagram (\code{n_changed}),
+#'   metric values and differences, and \code{match_score}.
+#' @export
+generate_unsolvable_sets <- function(anagrams, match_metrics = "MLBF",
+                                     tolerance = list(MLBF = 0.1),
+                                     n_swaps = 1, swap_type = "either",
+                                     swap_strategy = "phonetic",
+                                     keep_order = FALSE, reorder_depth = 2,
+                                     sig_index = NULL)
+{
+  if (is.null(sig_index)) sig_index <- grams::sig_index
+  if (swap_strategy == "weighted") swap_strategy <- "random"   # all options
+
+  fns <- metric_functions()[match_metrics]
+  if (any(vapply(fns, is.null, logical(1))))
+    stop("No function to compute: ",
+         paste(setdiff(match_metrics, names(metric_functions())), collapse = ", "),
+         call. = FALSE)
+
+  a <- dplyr::distinct(anagrams, item_nr, Solution, condition,
+                       anagram_condition, Anagram)
+  sols <- unique(a$Solution)
+  message("Finding letter changes for ", length(sols), " solutions...")
+
+  # letter changes depend only on the solution, so compute once per word
+  subs_cache <- lapply(sols, unsolvable_substitutions, n_swaps = n_swaps,
+                       swap_type = swap_type, swap_strategy = swap_strategy,
+                       sig_index = sig_index)
+  names(subs_cache) <- sols
+
+  # metric values of a vector of strings: one row per string, one column per metric
+  metric_values <- function(x) {
+    vals <- vapply(match_metrics, function(m)
+      vapply(x, fns[[m]], numeric(1), USE.NAMES = FALSE),
+      numeric(length(x)))
+    matrix(vals, nrow = length(x), dimnames = list(NULL, match_metrics))
+  }
+
+  rows <- lapply(seq_len(nrow(a)), function(i) {
+    subs <- subs_cache[[a$Solution[i]]]
+    if (is.null(subs)) return(NULL)
+
+    anagram  <- a$Anagram[i]
+    a_chars  <- strsplit(anagram, "")[[1]]
+    a_vals   <- metric_values(anagram)[1, ]
+
+    picked <- lapply(seq_len(nrow(subs)), function(k) {
+      base  <- apply_substitution(anagram, subs$from[k], subs$to[k])
+      cands <- if (keep_order) base else nearby_orderings(base, reorder_depth)
+
+      vals  <- matrix(metric_values(cands), nrow = length(cands))
+      diffs <- sweep(vals, 2, a_vals)
+      ok    <- apply(abs(diffs), 1, function(d) all(d <= unlist(tolerance[match_metrics])))
+      if (!any(ok)) return(NULL)
+
+      # nearest order first (fewest letters out of place), then closest match
+      moved <- vapply(cands, function(cc) sum(strsplit(cc, "")[[1]] != a_chars),
+                      numeric(1), USE.NAMES = FALSE)
+      score <- rowSums(abs(diffs))
+      best  <- which(ok)[order(moved[ok], score[ok])[1]]
+
+      data.frame(candidate = cands[best], substitution = subs$label[k],
+                 n_changed = moved[best], match_score = score[best],
+                 t(setNames(vals[best, ], match_metrics)),
+                 check.names = FALSE)
+    })
+
+    picked <- dplyr::bind_rows(picked)
+    if (nrow(picked) == 0) return(NULL)
+
+    out <- data.frame(item_nr           = unname(a$item_nr[i]),
+                      Solution          = unname(a$Solution[i]),
+                      condition         = unname(a$condition[i]),
+                      anagram_condition = unname(a$anagram_condition[i]),
+                      Anagram           = unname(anagram),
+                      candidate         = picked$candidate,
+                      substitution      = picked$substitution,
+                      n_swaps           = n_swaps,
+                      n_changed         = picked$n_changed,
+                      changes           = picked$substitution)
+
+    for (m in match_metrics) {
+      out[[paste0("Anagram_", m)]]    <- unname(a_vals[m])
+      out[[paste0("Unsolvable_", m)]] <- picked[[m]]
+      out[[paste0(m, "_diff")]]       <- picked[[m]] - unname(a_vals[m])
+    }
+    out$match_score <- picked$match_score
+    out
+  })
+
+  dplyr::bind_rows(rows)
+}
+
+
+# internal: orderings of a string reachable by up to `depth` swaps of two
+# letters, returned nearest first (fewest letters out of place)
+nearby_orderings <- function(s, depth = 2)
+{
+  chars <- strsplit(s, "")[[1]]
+  pairs <- utils::combn(length(chars), 2, simplify = FALSE)
+
+  out <- s
+  frontier <- s
+  for (d in seq_len(depth)) {
+    nxt <- character(0)
+    for (f in frontier) {
+      fc <- strsplit(f, "")[[1]]
+      for (p in pairs) {
+        x <- fc
+        x[p] <- x[rev(p)]
+        xs <- paste(x, collapse = "")
+        if (!xs %in% out && !xs %in% nxt) nxt <- c(nxt, xs)
+      }
+    }
+    out <- c(out, nxt)
+    frontier <- nxt
+  }
+
+  moved <- vapply(out, function(o) sum(strsplit(o, "")[[1]] != chars), numeric(1))
+  out[order(moved)]
 }

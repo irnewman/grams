@@ -4,21 +4,32 @@
 \alias{create_grams_template}
 \title{Create a GRAMS stimulus selection template}
 \usage{
-create_grams_template(path = "grams_workflow.Rmd", overwrite = FALSE)
+create_grams_template(
+  path = "grams_workflow.Rmd",
+  overwrite = FALSE,
+  open = interactive()
+)
 }
 \arguments{
-\item{path}{Path for the .Rmd file (default: "grams_workflow.Rmd").}
+\item{path}{Path for the new .Rmd file (default "grams_workflow.Rmd").}
 
-\item{overwrite}{Overwrite an existing file? (default: FALSE)}
+\item{overwrite}{Overwrite an existing file? (default \code{FALSE})}
+
+\item{open}{Open the file in RStudio after creating it (default
+\code{TRUE} when running interactively).}
 }
 \value{
 The file path, invisibly.
 }
 \description{
 Writes an R Markdown file that walks through the full GRAMS stimulus
-selection workflow: downloading and loading the database, selecting
-matched solution words, selecting matched anagrams, and (optionally)
-generating matched unsolvable anagrams. Users edit the example values
-and run the document chunk by chunk; interactive review windows open at
-each checkpoint.
+selection workflow: loading the database, defining the design, selecting
+solutions, anagrams and unsolvables, and saving verified output. Edit the
+design chunk, then run the document chunk by chunk.
+}
+\examples{
+\dontrun{
+create_grams_template()
+create_grams_template("my_study/stimuli_selection.Rmd")
+}
 }

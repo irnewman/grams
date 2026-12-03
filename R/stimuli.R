@@ -2756,7 +2756,8 @@ filter_unsolvable_anagrams <- function(unsolvables)
     rv$modal_id <- id                                                    # CHANGED
 
     modal_table <- candidates |>
-      dplyr::select(candidate, n_changed, changes, dplyr::all_of(diff_cols))
+      dplyr::select(dplyr::any_of(c("candidate", "substitution", "n_changed")),
+                    dplyr::all_of(diff_cols))
 
     for (dcol in diff_cols) {
       modal_table[[dcol]] <- round(modal_table[[dcol]], 4)
@@ -2864,21 +2865,35 @@ filter_unsolvable_anagrams <- function(unsolvables)
       show_unsolvable_modal(input$unsolvable_click)
     })
 
-    # handle modal confirmation
+    # handle modal confirmation: apply the chosen letter change to every
+    # anagram of the same solution, so their unsolvables share one letter set
     observeEvent(input$modal_confirm, {
       if (!is.null(rv$modal_id) && !is.null(input$modal_candidate_choice)) {
-        new_candidate <- input$modal_candidate_choice
 
-        rv$summary_table <- rv$summary_table |>
-          dplyr::mutate(
-            selected_unsolvable = ifelse(anagram_id == rv$modal_id,      # CHANGED
-                                         new_candidate,
-                                         selected_unsolvable)
-          )
+        chosen <- rv$data |>
+          dplyr::filter(anagram_id == rv$modal_id,
+                        candidate == input$modal_candidate_choice) |>
+          dplyr::slice(1)
+
+        if ("substitution" %in% names(rv$data)) {
+          updates <- rv$data |>
+            dplyr::filter(item_nr == chosen$item_nr,
+                          Solution == chosen$Solution,
+                          substitution == chosen$substitution) |>
+            dplyr::distinct(anagram_id, candidate)
+        } else {
+          updates <- data.frame(anagram_id = rv$modal_id,
+                                candidate = input$modal_candidate_choice)
+        }
+
+        idx <- match(rv$summary_table$anagram_id, updates$anagram_id)
+        rv$summary_table$selected_unsolvable <- ifelse(
+          is.na(idx), rv$summary_table$selected_unsolvable, updates$candidate[idx]
+        )
 
         rv$summary_table <- compute_balance_metrics(rv$summary_table, rv$data)
 
-        rv$modal_id <- NULL                                              # CHANGED
+        rv$modal_id <- NULL
         removeModal()
       }
     })
